@@ -20,6 +20,7 @@ extern crate arrow;
 extern crate criterion;
 
 use arrow::compute::kernels::cmp::*;
+use arrow::datatypes::BinaryType;
 use arrow::util::bench_util::*;
 use arrow::util::test_util::seedable_rng;
 use arrow::{array::*, datatypes::Float32Type, datatypes::Int32Type};
@@ -88,7 +89,11 @@ fn add_benchmark(c: &mut Criterion) {
     let arr_string = create_string_array::<i32>(SIZE, 0.0);
     let arr_string_view = create_string_view_array(SIZE, 0.0);
 
+    let arr_binary_a = create_binary_array_with_seed::<u64>(SIZE, 0.0, 42);
+    let arr_binary_b = create_binary_array_with_seed::<u64>(SIZE, 0.0, 43);
+
     let scalar = Float32Array::from(vec![1.0]);
+    let binary_scalar = FixedSizeBinaryArray::new_scalar(&[1u8; 8]);
 
     // eq benchmarks
 
@@ -388,6 +393,19 @@ fn add_benchmark(c: &mut Criterion) {
         })
         .bench_function("regexp_matches_utf8view scalar complex", |b| {
             b.iter(|| bench_stringview_regexp_is_match_scalar(&arr_string_view, ".*x{2}.xX.*xXX"))
+        });
+
+    group.finish();
+
+    // FixedSizeBinary (UUID-like 16 bytes) eq benchmarks
+    group = c.benchmark_group("FixedSizeBinary: comparison benchmarks".to_string());
+    // array vs array (full comparison)
+    group
+        .bench_function("eq FixedSizeBinary<16>", |b| {
+            b.iter(|| eq(&arr_binary_a, &arr_binary_b))
+        })
+        .bench_function("eq scalar FixedSizeBinary", |b| {
+            b.iter(|| eq(&arr_binary_a, &binary_scalar))
         });
 
     group.finish();
