@@ -254,7 +254,13 @@ fn compare_op(op: Op, lhs: &dyn Datum, rhs: &dyn Datum) -> Result<BooleanArray, 
             (Binary, Binary) => apply(op, l.as_binary::<i32>(), l_s, l_v, r.as_binary::<i32>(), r_s, r_v),
             (BinaryView, BinaryView) => apply(op, l.as_binary_view(), l_s, l_v, r.as_binary_view(), r_s, r_v),
             (LargeBinary, LargeBinary) => apply(op, l.as_binary::<i64>(), l_s, l_v, r.as_binary::<i64>(), r_s, r_v),
-            (FixedSizeBinary(_), FixedSizeBinary(_)) => apply(op, l.as_fixed_size_binary(), l_s, l_v, r.as_fixed_size_binary(), r_s, r_v),
+            (FixedSizeBinary(l_w), FixedSizeBinary(r_w)) if l_w == r_w => {
+                apply_fixed_size_binary(op, l_w, l.as_fixed_size_binary(), l_s, l_v, r.as_fixed_size_binary(), r_s, r_v)
+            },
+            (FixedSizeBinary(l_w), FixedSizeBinary(r_w)) => {
+                apply(op, l.as_fixed_size_binary(), l_s, l_v, r.as_fixed_size_binary(), r_s, r_v)
+            },
+
             (Null, Null) => None,
             _ => unreachable!(),
         };
@@ -371,6 +377,87 @@ fn apply<T: ArrayOrd>(
             Op::LessEqual => apply_op(r, r_s, l, l_s, true, T::is_lt),
             Op::Greater => apply_op(r, r_s, l, l_s, false, T::is_lt),
             Op::GreaterEqual => apply_op(l, l_s, r, r_s, true, T::is_lt),
+        };
+
+        // If a side had a dictionary, and was not scalar, we need to materialize this
+        Some(match (l_v, r_v) {
+            (Some(l_v), _) if l_s.is_none() => take_bits(l_v, buffer),
+            (_, Some(r_v)) if r_s.is_none() => take_bits(r_v, buffer),
+            _ => buffer,
+        })
+    }
+}
+
+/// Perform a potentially vectored `op` on the provided `ArrayOrd` with width information.
+///
+/// This allows SIMD optimizations for fixed size binary arrays.
+///
+/// We do not need to check for dictionaries as we compare two FixedSizeBinaryArrays
+/// This calls out into apply, if we cannot use a SIMD optimization, which will handle the dictionary cases.
+fn apply_fixed_size_binary(
+    op: Op,
+    width: i32,
+    l: &FixedSizeBinaryArray,
+    l_s: bool,
+    l_v: Option<&dyn AnyDictionaryArray>,
+    r: &FixedSizeBinaryArray,
+    r_s: bool,
+    r_v: Option<&dyn AnyDictionaryArray>,
+) -> Option<BooleanBuffer> {
+    if l.len() == 0 || r.len() == 0 {
+        return None; // Handle empty dictionaries
+    }
+
+    // Check if we can use SIMD optimizations for the given width,
+    // We currently enable this only for 8 and 16 byte fixed size binary arrays
+    // to reduce code bloat, but this can be extended to other widths as needed.
+    if width != 8 && width != 16 {
+        return apply(op, l, l_s, l_v, r, r_s, r_v);
+    }
+
+    let is_eq = match width {
+        8 => fixed_size_array_eq_with_width::<8>,
+        16 => fixed_size_array_eq_with_width::<16>,
+        _ => unreachable!(),
+    };
+    let is_lt = match width {
+        8 => fixed_size_array_lt_with_width::<8>,
+        16 => fixed_size_array_lt_with_width::<16>,
+        _ => unreachable!(),
+    };
+
+    // If neither side is scalar and any side has a dictionary, do vectored comparison
+    if !l_s && !r_s && (l_v.is_some() || r_v.is_some()) {
+        // Not scalar and at least one side has a dictionary, need to perform vectored comparison
+        let l_v = l_v
+            .map(|x| x.normalized_keys())
+            .unwrap_or_else(|| (0..l.len()).collect());
+
+        let r_v = r_v
+            .map(|x| x.normalized_keys())
+            .unwrap_or_else(|| (0..r.len()).collect());
+
+        assert_eq!(l_v.len(), r_v.len()); // Sanity check
+
+        Some(match op {
+            Op::Equal | Op::NotDistinct => apply_op_vectored(l, &l_v, r, &r_v, false, is_eq),
+            Op::NotEqual | Op::Distinct => apply_op_vectored(l, &l_v, r, &r_v, true, is_eq),
+            Op::Less => apply_op_vectored(l, &l_v, r, &r_v, false, is_lt),
+            Op::LessEqual => apply_op_vectored(r, &r_v, l, &l_v, true, is_lt),
+            Op::Greater => apply_op_vectored(r, &r_v, l, &l_v, false, is_lt),
+            Op::GreaterEqual => apply_op_vectored(l, &l_v, r, &r_v, true, is_lt),
+        })
+    } else {
+        let l_s = l_s.then(|| l_v.map(|x| x.normalized_keys()[0]).unwrap_or_default());
+        let r_s = r_s.then(|| r_v.map(|x| x.normalized_keys()[0]).unwrap_or_default());
+
+        let buffer = match op {
+            Op::Equal | Op::NotDistinct => apply_op(l, l_s, r, r_s, false, is_eq),
+            Op::NotEqual | Op::Distinct => apply_op(l, l_s, r, r_s, true, is_eq),
+            Op::Less => apply_op(l, l_s, r, r_s, false, is_lt),
+            Op::LessEqual => apply_op(r, r_s, l, l_s, true, is_lt),
+            Op::Greater => apply_op(r, r_s, l, l_s, false, is_lt),
+            Op::GreaterEqual => apply_op(l, l_s, r, r_s, true, is_lt),
         };
 
         // If a side had a dictionary, and was not scalar, we need to materialize this
@@ -636,6 +723,24 @@ impl<'a> ArrayOrd for &'a FixedSizeBinaryArray {
     }
 }
 
+/// Specialized equality comparison for fixed size array with known width
+///
+/// This allows the compiler to emit SIMD instructions for comparisons
+pub fn fixed_size_array_eq_with_width<'a, const W: usize>(l: &'a [u8], r: &'a [u8]) -> bool {
+    let l = &l[..W];
+    let r = &r[..W];
+    l == r
+}
+
+/// Specialized less-than comparison for fixed size arrays with known width
+///
+/// This allows the compiler to emit SIMD instructions for comparisons
+pub fn fixed_size_array_lt_with_width<'a, const W: usize>(l: &'a [u8], r: &'a [u8]) -> bool {
+    let l = &l[..W];
+    let r = &r[..W];
+    l < r
+}
+
 /// Compares two [`GenericByteViewArray`] at index `left_idx` and `right_idx`
 #[inline(always)]
 pub fn compare_byte_view<T: ByteViewType>(
@@ -816,5 +921,24 @@ mod tests {
         let col = DictionaryArray::try_new(keys, Arc::new(values)).unwrap();
 
         neq(&col.slice(0, col.len() - 1), &col.slice(1, col.len() - 1)).unwrap();
+    }
+
+    #[test]
+    fn test_optimized_fixed_size_comparison() {
+        // Two identical UUIDs, one different
+        let values = vec![&[1u8; 16][..], &[2u8; 16][..], &[1u8; 16][..]];
+
+        let array = FixedSizeBinaryArray::try_from_iter(values.into_iter()).unwrap();
+        // Compare element 0 == element 2
+        let left = array.slice(0, 1);
+        let right = array.slice(2, 1);
+
+        let result = eq(&left, &right).unwrap();
+        let result = result
+            .as_any()
+            .downcast_ref::<arrow_array::BooleanArray>()
+            .unwrap();
+
+        assert!(result.value(0));
     }
 }
