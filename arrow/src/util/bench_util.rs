@@ -75,6 +75,32 @@ where
         .collect()
 }
 
+/// Creates a [`FixedSizeBinaryArray`] of a given `size`, `width` and `null_density`
+/// filling it with random numbers generated using the provided `seed`.
+pub fn create_binary_array_with_seed<T>(
+    size: usize,
+    null_density: f32,
+    seed: u64,
+) -> FixedSizeBinaryArray
+where
+    Standard: Distribution<u8>,
+{
+    let mut rng = StdRng::seed_from_u64(seed);
+
+    let values = (0..size)
+        .map(|_| {
+            if rng.gen::<f32>() < null_density {
+                None
+            } else {
+                Some((0..size_of::<T>()).map(|_| rng.gen::<u8>()).collect())
+            }
+        })
+        .collect::<Vec<Option<Vec<u8>>>>();
+
+    FixedSizeBinaryArray::try_from_sparse_iter_with_size(values.into_iter(), size_of::<T>() as i32)
+        .unwrap()
+}
+
 /// Creates a [`PrimitiveArray`] of a given `size` and `null_density`
 /// filling it with random [`IntervalMonthDayNano`] generated using the provided `seed`.
 pub fn create_month_day_nano_array_with_seed(
